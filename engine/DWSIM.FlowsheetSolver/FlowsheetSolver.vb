@@ -2258,6 +2258,15 @@ Public Delegate Sub CustomEvent2(ByVal objinfo As CalculationArgs)
                 End If
             Next
 
+            If SimultaneousAdjustExperiment.Enabled Then
+                Dim xs = SimultaneousAdjustExperiment.Solve(x, tols, Function(xv) FunctionValueAsync(fobj, xv, ct),
+                    Sub(itn, e)
+                        fgui.ShowMessage(fgui.GetTranslatedString("SimultaneousAdjust") & ": Iteration #" & itn & ", NSSE: " & e, IFlowsheet.MessageType.Information)
+                        fs.CheckStatus()
+                    End Sub, 25)
+                Return
+            End If
+
             ic = 0
             Do
 
@@ -2423,6 +2432,8 @@ Public Delegate Sub CustomEvent2(ByVal objinfo As CalculationArgs)
     ''' <returns></returns>
     ''' <remarks></remarks>
     Private Shared Function FunctionValueAsync(ByVal fobj As Object, ByVal x() As Double, ct As CancellationToken) As Double()
+
+        Threading.Interlocked.Increment(SimultaneousAdjustExperiment.FlowsheetSolves)
 
         Dim fbag As IFlowsheet = TryCast(fobj, IFlowsheet)
 

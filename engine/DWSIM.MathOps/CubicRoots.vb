@@ -23,7 +23,25 @@ Namespace MathEx
 
     Public Class PolySolve
 
+        ''' <summary>Experiment switch DWSIM_EXP_CUBIC: Poly_Roots from the closed-form real roots.</summary>
+        Public Shared ReadOnly ClosedFormPolyRoots As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_CUBIC") = "1"
+
         Shared Function Poly_Roots(ByVal Coeff As Double()) As Double(,)
+
+            If ClosedFormPolyRoots Then
+                ' the real roots in closed form, ascending, in CalcRoots' layout (value, 0 = a root); a cubic with one
+                ' real root gives it in every row, as three Newton starts that all reach it do
+                Dim real = RealCubicRoots(Coeff)
+                If real.Count > 0 Then
+                    real.Sort()
+                    Dim roots(2, 1) As Double
+                    For i = 0 To 2
+                        roots(i, 0) = real(Math.Min(i, real.Count - 1))
+                        roots(i, 1) = 0.0#
+                    Next
+                    Return roots
+                End If
+            End If
 
             Return CalcRoots(Coeff(3), Coeff(2), Coeff(1), Coeff(0))
 

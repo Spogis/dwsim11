@@ -3223,6 +3223,7 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                     marcador3 = 0
 
                     Dim cont_int = 0
+                    Dim accW As New AndersonMixer(3)
                     Do
 
                         IObj2?.SetCurrent
@@ -3275,6 +3276,18 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                                 Vx(i) = (Vy(i) / Ki(i)) / stmp4
                                 i = i + 1
                             Loop Until i = n + 1
+                        End If
+
+                        If ConvergenceExperiments.FlashAnderson AndAlso cont_int >= 1 AndAlso ecount <= 20 AndAlso
+                            Ki.Select(Function(kk) Math.Abs(Math.Log(Math.Max(kk, 1.0E-300)))).Max() > 0.1 Then
+                            ' Anderson acceleration of the substitution on the incipient phase's composition: only away
+                            ' from the trivial solution (some |ln K| above 0.1) and in the first 20 outer iterations, after
+                            ' which a flash that has not settled is one with no saturation point to find
+                            If V = 0 Then accW.Push(Vy_ant, Vy) Else accW.Push(Vx_ant, Vx)
+                            Dim wmix = accW.Next()
+                            If wmix IsNot Nothing Then
+                                If V = 0 Then Vy = wmix Else Vx = wmix
+                            End If
                         End If
 
                         marcador2 = 0
@@ -3332,7 +3345,24 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                         i = i + 1
                     Loop Until i = n + 1
 
-                    If (P - fval / dFdP) < 0 Then
+                    If ConvergenceExperiments.SaturationLogNewton AndAlso stmp4 > 0.0 AndAlso dFdP <> 0.0 AndAlso
+                        Not Double.IsNaN(dFdP) Then
+
+                        ' Newton on ln(sum) in ln P: the saturation sum is close to a power of P, so its logarithm is
+                        ' nearly linear in ln P, and a step in ln P can never send P below zero
+                        Pant = P
+                        Dim dlnP As Double = -Math.Log(stmp4) * stmp4 / (P * dFdP)
+                        deltaP = P * (Math.Exp(dlnP) - 1.0)
+
+                        If Abs(deltaP) < etol / 1000 * Math.Min(1.0, P) And Abs(fval) < 10 * etol And ecount > 5 Then Exit Do
+
+                        ' the first steps by 10 % at most, as the step in P; later ones by a factor of 2 at most, so that a
+                        ' flat sum far from the line (above the cricondentherm) cannot throw P out of the equation of state
+                        If Abs(dlnP) > Math.Log(1.1) And ecount < 5 Then dlnP = Sign(dlnP) * Math.Log(1.1)
+                        If Abs(dlnP) > Math.Log(2.0) Then dlnP = Sign(dlnP) * Math.Log(2.0)
+                        P = P * Math.Exp(dlnP)
+
+                    ElseIf (P - fval / dFdP) < 0 Then
 
                         P = (P + Pant) / 2
 
@@ -3538,7 +3568,24 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
 
                     fval = stmp4 - 1
 
-                    If (P - fval / dFdP) < 0 Then
+                    If ConvergenceExperiments.SaturationLogNewton AndAlso stmp4 > 0.0 AndAlso dFdP <> 0.0 AndAlso
+                        Not Double.IsNaN(dFdP) Then
+
+                        ' Newton on ln(sum) in ln P: the saturation sum is close to a power of P, so its logarithm is
+                        ' nearly linear in ln P, and a step in ln P can never send P below zero
+                        Pant = P
+                        Dim dlnP As Double = -Math.Log(stmp4) * stmp4 / (P * dFdP)
+                        deltaP = P * (Math.Exp(dlnP) - 1.0)
+
+                        If Abs(deltaP) < etol / 1000 * Math.Min(1.0, P) And Abs(fval) < 10 * etol And ecount > 5 Then Exit Do
+
+                        ' the first steps by 10 % at most, as the step in P; later ones by a factor of 2 at most, so that a
+                        ' flat sum far from the line (above the cricondentherm) cannot throw P out of the equation of state
+                        If Abs(dlnP) > Math.Log(1.1) And ecount < 5 Then dlnP = Sign(dlnP) * Math.Log(1.1)
+                        If Abs(dlnP) > Math.Log(2.0) Then dlnP = Sign(dlnP) * Math.Log(2.0)
+                        P = P * Math.Exp(dlnP)
+
+                    ElseIf (P - fval / dFdP) < 0 Then
 
                         P = (P + Pant) / 2
 
@@ -4860,6 +4907,7 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                     marcador3 = 0
 
                     Dim cont_int = 0
+                    Dim accW As New AndersonMixer(3)
                     Do
 
                         IObj2?.SetCurrent
@@ -4897,6 +4945,15 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                         Else
                             Vx_ant = Vx.Clone
                             Vx = Vy.DivideY(Ki).MultiplyConstY(1.0 / stmp4)
+                        End If
+
+                        If False AndAlso ConvergenceExperiments.FlashAnderson AndAlso cont_int >= 1 Then
+                            ' (measured: slower in the PV flash - off)
+                            If V = 0.0 Then accW.Push(Vy_ant, Vy) Else accW.Push(Vx_ant, Vx)
+                            Dim wmix = accW.Next()
+                            If wmix IsNot Nothing Then
+                                If V = 0.0 Then Vy = wmix Else Vx = wmix
+                            End If
                         End If
 
                         marcador2 = 0
@@ -5026,6 +5083,12 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                     End If
 
                     deltaT = -currentDf * fval / dFdT
+                    If ConvergenceExperiments.SaturationLogNewton AndAlso stmp4 > 0.0 AndAlso dFdT <> 0.0 Then
+                        ' Newton on ln(sum) in 1/T: the saturation sum is close to exp(a - b/T), so its logarithm
+                        ' is nearly linear in 1/T
+                        Dim Tn As Double = 1.0 / (1.0 / T + Math.Log(stmp4) * stmp4 / (T * T * dFdT))
+                        If Tn > 0.0 AndAlso Not Double.IsInfinity(Tn) AndAlso Not Double.IsNaN(Tn) Then deltaT = currentDf * (Tn - T)
+                    End If
 
                     ' Progressive deltaT limiting: scale max step down with iteration count
                     Dim currentMaxdT As Double = maxdT / (1.0 + Math.Floor(ecount / 10.0))
@@ -5309,6 +5372,12 @@ out:        WriteDebugInfo("PT Flash [NL]: Converged in " & ecount & " iteration
                     End If
 
                     deltaT = -currentDf * fval / dFdT
+                    If ConvergenceExperiments.SaturationLogNewton AndAlso stmp4 > 0.0 AndAlso dFdT <> 0.0 Then
+                        ' Newton on ln(sum) in 1/T: the saturation sum is close to exp(a - b/T), so its logarithm
+                        ' is nearly linear in 1/T
+                        Dim Tn As Double = 1.0 / (1.0 / T + Math.Log(stmp4) * stmp4 / (T * T * dFdT))
+                        If Tn > 0.0 AndAlso Not Double.IsInfinity(Tn) AndAlso Not Double.IsNaN(Tn) Then deltaT = currentDf * (Tn - T)
+                    End If
 
                     IObj2?.Paragraphs.Add(String.Format("Temperature error: {0} K", deltaT))
 

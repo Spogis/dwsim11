@@ -1482,7 +1482,12 @@ Namespace PropertyPackages
         ''' <param name="P">Pressure of the system.</param>
         ''' <returns>An array containing K-values for all components in the mixture.</returns>
         ''' <remarks>The composition vector must follow the same sequence as the components which were added in the material stream.</remarks>
+        ''' <summary>Experiment counter: K-value evaluations (two fugacity-coefficient sets each) since the process started.</summary>
+        Public Shared KValueEvaluations As Long = 0
+
         Public Overridable Overloads Function DW_CalcKvalue(ByVal Vx As Double(), ByVal Vy As Double(), ByVal T As Double, ByVal P As Double, Optional ByVal type As String = "LV") As Double()
+
+            Threading.Interlocked.Increment(KValueEvaluations)
 
             'If Vx.HasNaN() Or Vx.HasInf() Then
             '    Throw New Exception(String.Format("Tried to calculate K-values with invalid liquid composition: {0}", Vx.ToArrayString()))

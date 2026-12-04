@@ -19,6 +19,284 @@ Namespace MathEx.Optimization
 
     Public Class NewtonSolver
 
+        ' --- convergence experiments (environment switches, off by default) ---
+        ''' <summary>Experiment counter: evaluations of F by every NewtonSolver, Jacobians included, since the process started.</summary>
+        Public Shared FunctionEvaluations As Long = 0
+        Private Shared ReadOnly ExpEps As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_NEWTONEPS") = "1"
+        Private Shared ReadOnly ExpCache As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_NEWTONCACHE") = "1"
+        Private Shared ReadOnly ExpShamanskii As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_SHAMANSKII") = "1"
+        Private Shared ReadOnly ExpDogleg As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_DOGLEG") = "1"
+        ''' <summary>DWSIM_EXP_SHAM_M: how many steps Shamanskii may take on one Jacobian after the Newton step (1 by default).</summary>
+        Private Shared ReadOnly ExpShamM As Integer = ShamSteps()
+        Private Shared Function ShamSteps() As Integer
+            Dim m As Integer
+            If Integer.TryParse(Environment.GetEnvironmentVariable("DWSIM_EXP_SHAM_M"), m) AndAlso m > 1 Then Return m
+            Return 1
+        End Function
+        Private _cacheX As Double() = Nothing
+        Private _shamRejected As Integer = 0
+        Private _shamPause As Integer = 0
+        Private _cacheF As Double() = Nothing
+
+        ''' <summary>
+        ''' F counted, and with DWSIM_EXP_NEWTONCACHE the value at the point of the last call handed back without calling F
+        ''' again: the line search evaluates the point it accepts, and the next iteration used to evaluate it once more.
+        ''' Only the last call is kept, so a hit means that F's own state is already the one of this point.
+        ''' </summary>
+        Private Function Counted(f As Func(Of Double(), Double())) As Func(Of Double(), Double())
+            _cacheX = Nothing
+            _cacheF = Nothing
+            Return Function(xx As Double()) As Double()
+                       If ExpCache AndAlso _cacheX IsNot Nothing AndAlso _cacheF IsNot Nothing AndAlso xx.Length = _cacheX.Length Then
+                           Dim same As Boolean = True
+                           For i = 0 To xx.Length - 1
+                               If xx(i) <> _cacheX(i) Then
+                                   same = False
+                                   Exit For
+                               End If
+                           Next
+                           If same Then Return _cacheF.Clone()
+                       End If
+                       Threading.Interlocked.Increment(FunctionEvaluations)
+                       Dim r = f(xx)
+                       If ExpCache AndAlso r IsNot Nothing Then
+                           _cacheX = xx.Clone()
+                           _cacheF = r.Clone()
+                       End If
+                       Return r
+                   End Function
+        End Function
+
+        ''' <summary>The step cap of solve_internal, applied to dx in place.</summary>
+        Private Sub CapStep(x As Double(), dx As Double())
+            If ScaleWholeStep Then
+                Dim xmax As Double = 0.0
+                For i = 0 To x.Length - 1
+                    If Math.Abs(x(i)) > xmax Then xmax = Math.Abs(x(i))
+                Next
+                Dim floor As Double = 0.001 * xmax
+                Dim worst As Double = 0.0
+                For i = 0 To x.Length - 1
+                    Dim r As Double = Math.Abs(dx(i)) / Math.Max(Math.Abs(x(i)), floor)
+                    If r > worst Then worst = r
+                Next
+                If worst > MaximumDelta Then
+                    Dim sc As Double = MaximumDelta / worst
+                    For i = 0 To x.Length - 1
+                        dx(i) *= sc
+                    Next
+                End If
+            Else
+                For i = 0 To x.Length - 1
+                    If Math.Abs(x(i)) >= 1.0E-20 AndAlso Math.Abs(dx(i) / x(i)) > MaximumDelta Then
+                        dx(i) = Math.Sign(dx(i)) * Math.Abs(x(i)) * MaximumDelta
+                    End If
+                Next
+            End If
+        End Sub
+
+        ''' <summary>
+        ''' Newton with a trust region (Powell's dogleg) on the merit |F|^2/2, in variables scaled by their size: one run,
+        ''' the step between the Newton step and the steepest-descent (Cauchy) step chosen by the region, which grows after
+        ''' a step that did what its linear model said and shrinks after one that did not - in place of the restarts of
+        ''' the damping ladder. Throws ArgumentException when the region collapses or the iterations run out.
+        ''' </summary>
+        Private Function solve_dogleg(epsilon As Double, functionbody As Func(Of Double(), Double()), vars As Double()) As Double()
+
+            fxb = functionbody
+            Dim n = vars.Length
+            Dim x = CType(vars.Clone(), Double())
+            Dim fx = fxb.Invoke(x)
+            Dim fsum = MathEx.Common.SumSqr(fx)
+            Dim radius As Double = -1.0
+            _Iterations = 0
+
+            Do
+                If Double.IsNaN(fsum) Then Throw New ArgumentException("dogleg: NaN")
+                If fsum < Tolerance Then Exit Do
+                If _Iterations > MaxIterations Then Throw New ArgumentException("dogleg: not converged")
+
+                _jacobian = True
+                Dim J = gradient(epsilon, x, fx)
+                _jacobian = False
+
+                ' scaled variables u = D x
+                Dim xmax As Double = 0.0
+                For i = 0 To n - 1
+                    xmax = Math.Max(xmax, Math.Abs(x(i)))
+                Next
+                Dim D(n - 1) As Double
+                For i = 0 To n - 1
+                    D(i) = 1.0 / Math.Max(Math.Max(Math.Abs(x(i)), 0.001 * xmax), 1.0E-10)
+                Next
+                Dim Ju(n - 1, n - 1) As Double
+                For r = 0 To n - 1
+                    For c = 0 To n - 1
+                        Ju(r, c) = J(r, c) / D(c)
+                    Next
+                Next
+
+                ' Newton step in u, through the same row and column equilibration as solve_internal
+                Dim rs(n - 1), cs(n - 1) As Double
+                For r = 0 To n - 1
+                    Dim m As Double = 0.0
+                    For c = 0 To n - 1
+                        m = Math.Max(m, Math.Abs(Ju(r, c)))
+                    Next
+                    rs(r) = If(m > 0.0, 1.0 / m, 1.0)
+                Next
+
+                ' the merit the region is judged on: each equation divided by the largest entry of its row (the
+                ' scaling the line search uses with ScaleLineSearchRows), fixed for this iteration so that the model
+                ' and F are measured alike - unscaled, a material balance weighted 1e6 decides every step alone
+                Dim fxs(n - 1) As Double
+                Dim fsums As Double = 0.0
+                For r = 0 To n - 1
+                    fxs(r) = rs(r) * fx(r)
+                    fsums += fxs(r) * fxs(r)
+                Next
+                For c = 0 To n - 1
+                    Dim m As Double = 0.0
+                    For r = 0 To n - 1
+                        m = Math.Max(m, Math.Abs(rs(r) * Ju(r, c)))
+                    Next
+                    cs(c) = If(m > 0.0, 1.0 / m, 1.0)
+                Next
+                Dim As_(n - 1, n - 1), bs(n - 1) As Double
+                For r = 0 To n - 1
+                    bs(r) = -rs(r) * fx(r)
+                    For c = 0 To n - 1
+                        As_(r, c) = rs(r) * Ju(r, c) * cs(c)
+                    Next
+                Next
+                Dim uN(n - 1) As Double
+                Dim newtonOK As Boolean = True
+                Try
+                    Dim z = MathNet.Numerics.LinearAlgebra.Matrix(Of Double).Build.DenseOfArray(As_).Solve(
+                        MathNet.Numerics.LinearAlgebra.Vector(Of Double).Build.DenseOfArray(bs)).ToArray()
+                    For c = 0 To n - 1
+                        uN(c) = cs(c) * z(c)
+                        If Double.IsNaN(uN(c)) OrElse Double.IsInfinity(uN(c)) Then newtonOK = False
+                    Next
+                Catch ex As Exception
+                    newtonOK = False
+                End Try
+
+                ' Cauchy step: along -g = -(R Ju)' (R F), to the minimum of the linear model
+                Dim g(n - 1) As Double
+                For c = 0 To n - 1
+                    Dim s As Double = 0.0
+                    For r = 0 To n - 1
+                        s += rs(r) * Ju(r, c) * fxs(r)
+                    Next
+                    g(c) = s
+                Next
+                Dim gg As Double = 0.0, Jg2 As Double = 0.0
+                For c = 0 To n - 1
+                    gg += g(c) * g(c)
+                Next
+                For r = 0 To n - 1
+                    Dim s As Double = 0.0
+                    For c = 0 To n - 1
+                        s += rs(r) * Ju(r, c) * g(c)
+                    Next
+                    Jg2 += s * s
+                Next
+                Dim uC(n - 1) As Double
+                Dim tau As Double = If(Jg2 > 0.0, gg / Jg2, 0.0)
+                For c = 0 To n - 1
+                    uC(c) = -tau * g(c)
+                Next
+
+                Dim nN As Double = If(newtonOK, Math.Sqrt(uN.Sum(Function(v) v * v)), Double.PositiveInfinity)
+                Dim nC As Double = Math.Sqrt(uC.Sum(Function(v) v * v))
+                ' the first region: the Newton step under the solver's own cap on a relative change
+                ' the region's radius goes up to MaximumDelta for every variable at once; a step that would move any one
+                ' variable by more than MaximumDelta of its size is shortened along its own direction (the cap of the
+                ' Newton step in solve_internal, with ScaleWholeStep)
+                Dim rmax As Double = MaximumDelta * Math.Sqrt(n)
+                If radius < 0.0 Then radius = Math.Min(If(newtonOK, nN, nC), rmax)
+                radius = Math.Min(radius, rmax)
+                If radius <= 0.0 Then Throw New ArgumentException("dogleg: zero step")
+
+                Dim accepted As Boolean = False
+                For trial = 1 To 30
+                    Dim u(n - 1) As Double
+                    If newtonOK AndAlso nN <= radius Then
+                        u = uN
+                    ElseIf nC >= radius OrElse Not newtonOK Then
+                        For c = 0 To n - 1
+                            u(c) = uC(c) * radius / Math.Max(nC, 1.0E-300)
+                        Next
+                    Else
+                        ' the point where the segment from the Cauchy step to the Newton step leaves the region
+                        Dim a As Double = 0.0, b As Double = 0.0, cc As Double = nC * nC - radius * radius
+                        For c = 0 To n - 1
+                            Dim dd = uN(c) - uC(c)
+                            a += dd * dd
+                            b += 2.0 * uC(c) * dd
+                        Next
+                        Dim beta = (-b + Math.Sqrt(Math.Max(b * b - 4.0 * a * cc, 0.0))) / (2.0 * a)
+                        For c = 0 To n - 1
+                            u(c) = uC(c) + beta * (uN(c) - uC(c))
+                        Next
+                    End If
+                    Dim umax As Double = u.Max(Function(v) Math.Abs(v))
+                    If umax > MaximumDelta Then
+                        Dim shrink = MaximumDelta / umax
+                        Dim us(n - 1) As Double
+                        For c = 0 To n - 1
+                            us(c) = u(c) * shrink
+                        Next
+                        u = us
+                    End If
+                    Dim stepNorm As Double = Math.Sqrt(u.Sum(Function(v) v * v))
+
+                    ' the linear model's prediction, and what F does
+                    Dim pred As Double = fsums
+                    Dim lin As Double = 0.0
+                    For r = 0 To n - 1
+                        Dim s As Double = fxs(r)
+                        For c = 0 To n - 1
+                            s += rs(r) * Ju(r, c) * u(c)
+                        Next
+                        lin += s * s
+                    Next
+                    pred -= lin
+                    Dim xt(n - 1) As Double
+                    For c = 0 To n - 1
+                        xt(c) = x(c) + u(c) / D(c)
+                    Next
+                    Dim ft = fxb.Invoke(xt)
+                    Dim ftsum = MathEx.Common.SumSqr(ft)
+                    Dim ftsums As Double = 0.0
+                    For r = 0 To n - 1
+                        ftsums += (rs(r) * ft(r)) ^ 2
+                    Next
+                    Dim rho As Double = If(pred > 0.0 AndAlso Not Double.IsNaN(ftsums), (fsums - ftsums) / pred, -1.0)
+
+                    If rho > 0.0001 Then
+                        x = xt
+                        fx = ft
+                        fsum = ftsum
+                        accepted = True
+                        If rho > 0.75 AndAlso stepNorm >= 0.99 * radius Then radius = Math.Min(2.0 * radius, rmax)
+                        If rho < 0.25 Then radius = 0.5 * stepNorm
+                        Exit For
+                    Else
+                        radius = 0.25 * stepNorm
+                        If radius < 1.0E-12 Then Exit For
+                    End If
+                Next
+                If Not accepted Then Throw New ArgumentException("dogleg: region collapsed")
+                _Iterations += 1
+            Loop
+
+            _jac = Nothing
+            Return x
+
+        End Function
+
         Public Property Tolerance As Double = 0.0001
 
         Public Property MaxIterations As Integer = 100
@@ -139,6 +417,11 @@ Namespace MathEx.Optimization
             Dim dfacs As Double() = New Double() {0.1, 0.2, 0.4, 0.6, 0.8, 1.0}
             Dim epsilons As Double() = New Double() {0.000000000001, 0.00000001, 0.0001, 0.001, 0.01, 0.1}
 
+            functionbody = Counted(functionbody)
+            ' a relative perturbation of 1e-12 leaves a central difference with about 1e-4 of rounding error, more where
+            ' F carries the noise of an inner iteration: start from 1e-6
+            If ExpEps Then epsilons = New Double() {0.000001, 0.00000001, 0.0001, 0.001, 0.01, 0.1}
+
             Dim leave As Boolean = False
             Dim finalx As Double() = vars
             _stalledX = Nothing
@@ -148,6 +431,16 @@ Namespace MathEx.Optimization
             dfdx = Nothing
 
             If Not Double.IsNaN(Epsilon) Then epsilons = New Double() {Epsilon}
+
+            If ExpDogleg Then
+                ' one run with a trust region instead of the ladder of restarts; the ladder stays as the fallback
+                For Each eps In epsilons.Take(2)
+                    Try
+                        Return solve_dogleg(eps, functionbody, vars)
+                    Catch exd As ArgumentException
+                    End Try
+                Next
+            End If
 
             If EnableDamping Then
                 For Each d In dfacs
@@ -198,6 +491,11 @@ Namespace MathEx.Optimization
             Dim dfacs As Double() = New Double() {0.1, 0.2, 0.4, 0.6, 0.8, 1.0}
             Dim epsilons As Double() = New Double() {0.000000000001, 0.00000001, 0.0001, 0.001, 0.01, 0.1}
 
+            functionbody = Counted(functionbody)
+            ' a relative perturbation of 1e-12 leaves a central difference with about 1e-4 of rounding error, more where
+            ' F carries the noise of an inner iteration: start from 1e-6
+            If ExpEps Then epsilons = New Double() {0.000001, 0.00000001, 0.0001, 0.001, 0.01, 0.1}
+
             Dim leave As Boolean = False
             Dim finalx As Double() = vars
             _stalledX = Nothing
@@ -209,6 +507,16 @@ Namespace MathEx.Optimization
             ' the perturbation is for a Jacobian built here by finite differences: with the gradient supplied each
             ' of them would repeat the same run
             If Not UseBroydenApproximation Then epsilons = New Double() {epsilons(0)}
+
+            If ExpDogleg Then
+                ' one run with a trust region instead of the ladder of restarts; the ladder stays as the fallback
+                For Each eps In epsilons.Take(2)
+                    Try
+                        Return solve_dogleg(eps, functionbody, vars)
+                    Catch exd As ArgumentException
+                    End Try
+                Next
+            End If
 
             If EnableDamping Then
                 For Each d In dfacs
@@ -422,6 +730,7 @@ Namespace MathEx.Optimization
                     cscale(c) = If(mcol > 0.0, 1.0 / mcol, 1.0)
                 Next
                 Dim ase(nrc - 1, nrc - 1), bse(nrc - 1) As Double
+                Dim luSham As MathNet.Numerics.LinearAlgebra.Factorization.LU(Of Double) = Nothing
                 For r As Integer = 0 To nrc - 1
                     bse(r) = rscale(r) * fx(r)
                     For c As Integer = 0 To nrc - 1
@@ -595,6 +904,72 @@ Namespace MathEx.Optimization
                 '    Next
 
                 'End If
+
+                ' Shamanskii is a local method: a second step on the same Jacobian only after a Newton step that was taken
+                ' whole (no damping, no backtracking), where the linear model has just been shown to hold; elsewhere the
+                ' solver does exactly what it did before
+                Dim shamTry As Boolean = ExpShamanskii AndAlso df >= 0.999
+                If shamTry AndAlso _shamPause > 0 Then
+                    ' after two rejected extra steps in a row, none for five iterations: where the Jacobian goes stale at
+                    ' once (a column that is not converging) every extra step costs evaluations and buys nothing
+                    _shamPause -= 1
+                    shamTry = False
+                End If
+                If shamTry Then
+                    ' Shamanskii: a second step on the same Jacobian - its equilibrated matrix, factorised once - taken only
+                    ' when it lowers the residual; it costs one or two evaluations of F where a new Jacobian costs 2n
+                    Dim sPrev As Double = fxsum
+                    For shamStep As Integer = 1 To ExpShamM
+                    Dim f2 = fxb.Invoke(x)
+                    Dim s2 = MathEx.Common.SumSqr(f2)
+                    ' a further step on the same Jacobian only while the last one at least halved the residual
+                    If shamStep > 1 AndAlso s2 > 0.25 * sPrev Then Exit For
+                    sPrev = s2
+                    If s2 >= Tolerance AndAlso Not Double.IsNaN(s2) Then
+                        Try
+                            If luSham Is Nothing Then luSham = MathNet.Numerics.LinearAlgebra.Matrix(Of Double).Build.DenseOfArray(ase).LU()
+                            Dim b2(nrc - 1) As Double
+                            For r As Integer = 0 To nrc - 1
+                                b2(r) = rscale(r) * f2(r)
+                            Next
+                            Dim z2 = luSham.Solve(MathNet.Numerics.LinearAlgebra.Vector(Of Double).Build.DenseOfArray(b2)).ToArray()
+                            Dim d2(nrc - 1) As Double
+                            Dim finite As Boolean = True
+                            For c As Integer = 0 To nrc - 1
+                                d2(c) = cscale(c) * z2(c)
+                                If Double.IsNaN(d2(c)) OrElse Double.IsInfinity(d2(c)) Then finite = False
+                            Next
+                            If finite Then
+                                CapStep(x, d2)
+                                Dim x2(x.Length - 1) As Double
+                                For i = 0 To x.Length - 1
+                                    x2(i) = x(i) - d2(i)
+                                Next
+                                Dim f3 = fxb.Invoke(x2)
+                                If MathEx.Common.SumSqr(f3) <= s2 * (1.0 - 2.0 * ArmijoC1) Then
+                                    x = x2
+                                    If shamStep = 1 Then _shamRejected = 0
+                                Else
+                                    If shamStep = 1 Then
+                                        _shamRejected += 1
+                                        If _shamRejected >= 2 Then
+                                            _shamPause = 5
+                                            _shamRejected = 0
+                                        End If
+                                    End If
+                                    Exit For
+                                End If
+                            Else
+                                Exit For
+                            End If
+                        Catch exs As Exception
+                            Exit For
+                        End Try
+                    Else
+                        Exit For
+                    End If
+                    Next
+                End If
 
                 _Iterations += 1
 
