@@ -2001,6 +2001,7 @@ Namespace UnitOperations.Auxiliary.SepOps.SolvingMethods
                         Dim nsolv As New NewtonSolver()
                         nsolv.EnableDamping = True
                         nsolv.ExpandFactor = 1.6
+                        nsolv.UseShamanskii = True
                         nsolv.MaximumDelta = 0.2
                         ' scale the step as a whole rather than clip it variable by variable: a column carries
                         ' trace components whose corrections are many times their size, and clipping those one

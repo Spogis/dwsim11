@@ -28,6 +28,8 @@ Namespace MathEx.Optimization
         Private Shared ReadOnly ExpDogleg As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_DOGLEG") = "1"
         ''' <summary>DWSIM_EXP_SHAM_M: how many steps Shamanskii may take on one Jacobian after the Newton step (1 by default).</summary>
         Private Shared ReadOnly ExpShamM As Integer = ShamSteps()
+        ''' <summary>DWSIM_EXP_SHAM_LOCAL: the Shamanskii step only after a full Newton step.</summary>
+        Private Shared ReadOnly ShamLocal As Boolean = Environment.GetEnvironmentVariable("DWSIM_EXP_SHAM_LOCAL") = "1"
         Private Shared Function ShamSteps() As Integer
             Dim m As Integer
             If Integer.TryParse(Environment.GetEnvironmentVariable("DWSIM_EXP_SHAM_M"), m) AndAlso m > 1 Then Return m
@@ -35,6 +37,14 @@ Namespace MathEx.Optimization
         End Function
         Private _cacheX As Double() = Nothing
         Private _shamRejected As Integer = 0
+        Private Shared ReadOnly TraceFile As String = Environment.GetEnvironmentVariable("DWSIM_NEWTON_TRACE_FILE")
+        Private Shared ReadOnly TraceLock As New Object()
+        Private Shared Sub Trace(line As String)
+            If String.IsNullOrEmpty(TraceFile) Then Exit Sub
+            SyncLock TraceLock
+                IO.File.AppendAllText(TraceFile, line & Environment.NewLine)
+            End SyncLock
+        End Sub
         Private _shamPause As Integer = 0
         Private _cacheF As Double() = Nothing
 
@@ -297,6 +307,13 @@ Namespace MathEx.Optimization
 
         End Function
 
+        ''' <summary>
+        ''' Lets this solve take Shamanskii steps (with DWSIM_EXP_SHAMANSKII=1): further steps on the same Jacobian while they
+        ''' lower the residual. Off by default: a caller whose equations have more than one root - the Equilibrium reactor's
+        ''' ideal extents - can be carried to another root by the faster steps.
+        ''' </summary>
+        Public Property UseShamanskii As Boolean = False
+
         Public Property Tolerance As Double = 0.0001
 
         Public Property MaxIterations As Integer = 100
@@ -452,6 +469,10 @@ Namespace MathEx.Optimization
                             leave = True
                         Catch ex As ArgumentException
                             'try next parameters
+                            Trace("FAIL " & ex.Message)
+                        Catch exo As Exception
+                            Trace("EXC " & exo.GetType().Name & ": " & exo.Message.Split(ChrW(10))(0))
+                            Throw
                         End Try
                     Next
                 Next
@@ -528,6 +549,10 @@ Namespace MathEx.Optimization
                             leave = True
                         Catch ex As ArgumentException
                             'try next parameters
+                            Trace("FAIL " & ex.Message)
+                        Catch exo As Exception
+                            Trace("EXC " & exo.GetType().Name & ": " & exo.Message.Split(ChrW(10))(0))
+                            Throw
                         End Try
                     Next
                 Next
@@ -673,6 +698,7 @@ Namespace MathEx.Optimization
         Private Function solve_internal(mindamp As Double, epsilon As Double, functionbody As Func(Of Double(), Double()), vars As Double()) As Double()
 
             fxb = functionbody
+            Trace(String.Format(Globalization.CultureInfo.InvariantCulture, "COMBO mindamp={0} eps={1:E0} n={2} tol={3:E1} maxit={4}", mindamp, epsilon, vars.Length, Tolerance, MaxIterations))
 
             Dim fx(), x(), dx(), dfdx(,), df, fxsum, fxsum0 As Double
             Dim success As Boolean = False
@@ -908,7 +934,7 @@ Namespace MathEx.Optimization
                 ' Shamanskii is a local method: a second step on the same Jacobian only after a Newton step that was taken
                 ' whole (no damping, no backtracking), where the linear model has just been shown to hold; elsewhere the
                 ' solver does exactly what it did before
-                Dim shamTry As Boolean = ExpShamanskii AndAlso df >= 0.999
+                Dim shamTry As Boolean = ExpShamanskii AndAlso UseShamanskii AndAlso (Not ShamLocal OrElse df >= 0.999)
                 If shamTry AndAlso _shamPause > 0 Then
                     ' after two rejected extra steps in a row, none for five iterations: where the Jacobian goes stale at
                     ' once (a column that is not converging) every extra step costs evaluations and buys nothing
@@ -971,6 +997,7 @@ Namespace MathEx.Optimization
                     Next
                 End If
 
+                Trace(String.Format(Globalization.CultureInfo.InvariantCulture, "IT {0} f={1:E4} df={2:E3} sham={3} x={4}", _Iterations, fxsum, df, If(ExpShamanskii, If(shamTry, "try", "skip"), "off"), String.Join(";", x.Select(Function(v) v.ToString("G8", Globalization.CultureInfo.InvariantCulture)))))
                 _Iterations += 1
 
                 ' a step taken on the scaled rows can leave the sum of squares as it comes higher than it was
@@ -990,6 +1017,7 @@ Namespace MathEx.Optimization
 
             If dfdx Is Nothing Then dfdx = gradient(epsilon, x, fx)
 
+            Trace("DONE x=" & String.Join(";", x.Select(Function(v) v.ToString("G8", Globalization.CultureInfo.InvariantCulture))) & " f=" & MathEx.Common.SumSqr(fx).ToString("E3", Globalization.CultureInfo.InvariantCulture))
             _jac = dfdx
 
             Return x
